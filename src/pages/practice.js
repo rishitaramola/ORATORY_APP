@@ -4,13 +4,14 @@
 
 import { AudioEngine } from '../core/audio-engine.js';
 import { SpeechEngine } from '../core/speech-engine.js';
+import { GeminiCoach } from '../core/gemini-coach.js';
 import { WaveformVisualizer } from '../components/waveform.js';
 import { ChartRenderer } from '../components/charts.js';
 import { scriptCategories, practiceScripts, languages } from '../data/scripts.js';
 import { storage } from '../utils/storage.js';
 import { formatTime, getScoreColor, getScoreLabel } from '../utils/helpers.js';
 
-let audioEngine, speechEngine, waveViz, specViz;
+let audioEngine, speechEngine, geminiCoach, waveViz, specViz;
 let isRecording = false;
 let sessionTimer = null;
 let sessionSeconds = 0;
@@ -142,9 +143,31 @@ export function renderPractice(container) {
     <div id="results-overlay" class="results-overlay" style="display:none">
       <div class="results-card">
         <h2 class="heading-2 mb-4">Session Complete! 🎉</h2>
-        <div id="results-ring" class="results-score" style="margin:0 auto 24px"></div>
-        <div id="results-label" style="font-size:var(--text-xl);font-weight:600;margin-bottom:24px"></div>
-        <div class="results-metrics" id="results-metrics"></div>
+        
+        <!-- Tab Switcher -->
+        <div class="results-tabs">
+          <button class="results-tab active" data-tab="metrics">📊 Metrics</button>
+          <button class="results-tab" data-tab="ai-coach">🤖 AI Coach</button>
+        </div>
+
+        <!-- Metrics Tab -->
+        <div id="tab-metrics" class="results-tab-content active">
+          <div id="results-ring" class="results-score" style="margin:0 auto 24px"></div>
+          <div id="results-label" style="font-size:var(--text-xl);font-weight:600;margin-bottom:24px"></div>
+          <div class="results-metrics" id="results-metrics"></div>
+        </div>
+
+        <!-- AI Coach Tab -->
+        <div id="tab-ai-coach" class="results-tab-content">
+          <div id="ai-coach-content">
+            <div class="ai-loading">
+              <div class="ai-loading__icon">🤖</div>
+              <div class="ai-loading__text">Gemini is analyzing your speech...</div>
+              <div class="ai-loading__bar"><div class="ai-loading__bar-fill"></div></div>
+            </div>
+          </div>
+        </div>
+
         <div style="margin-top:24px;display:flex;gap:12px;justify-content:center">
           <button class="btn btn-secondary" id="results-close">Back to Practice</button>
           <button class="btn btn-primary" id="results-retry">Practice Again</button>
@@ -159,6 +182,7 @@ export function renderPractice(container) {
 function initPractice() {
   audioEngine = new AudioEngine();
   speechEngine = new SpeechEngine();
+  geminiCoach = new GeminiCoach();
   
   const waveCanvas = document.getElementById('waveform-canvas');
   const specCanvas = document.getElementById('spectrum-canvas');
@@ -195,6 +219,16 @@ function initPractice() {
   document.getElementById('results-retry')?.addEventListener('click', () => {
     document.getElementById('results-overlay').style.display = 'none';
     resetSession();
+  });
+
+  // Tab switching
+  document.querySelectorAll('.results-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.results-tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.results-tab-content').forEach(c => c.classList.remove('active'));
+      tab.classList.add('active');
+      document.getElementById('tab-' + tab.dataset.tab)?.classList.add('active');
+    });
   });
 
   // Audio data listener
@@ -414,9 +448,15 @@ function showResults() {
   });
   storage.incrementStreak();
 
-  // Show results
+  // Show results — metrics tab first
   const overlay = document.getElementById('results-overlay');
   overlay.style.display = 'flex';
+
+  // Reset tabs to metrics
+  document.querySelectorAll('.results-tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.results-tab-content').forEach(c => c.classList.remove('active'));
+  document.querySelector('[data-tab="metrics"]')?.classList.add('active');
+  document.getElementById('tab-metrics')?.classList.add('active');
 
   const ring = document.getElementById('results-ring');
   ChartRenderer.ringChart(ring, overallScore, 100, {
@@ -455,6 +495,171 @@ function showResults() {
       <div style="font-size:var(--text-xs);color:var(--text-tertiary);margin-top:4px">Avg Pitch Hz</div>
     </div>
   `;
+
+  // Fire Gemini AI Coach analysis in background
+  const aiContent = document.getElementById('ai-coach-content');
+  aiContent.innerHTML = `
+    <div class="ai-loading">
+      <div class="ai-loading__icon">🤖</div>
+      <div class="ai-loading__text">Gemini is analyzing your speech...</div>
+      <div class="ai-loading__bar"><div class="ai-loading__bar-fill"></div></div>
+    </div>
+  `;
+
+  geminiCoach.analyzeSession({
+    transcript: sessionData.transcript,
+    targetScript: targetText,
+    wpm: sessionData.wpm,
+    fillerCount: sessionData.fillerCount,
+    fillerWords: sessionData.fillerWords,
+    clarity,
+    pitchAvg: audioEngine.getAveragePitch(),
+    pitchVariance: pitchVar,
+    pauses: audioEngine.pauses,
+    emotionScores: {
+      confidence: Math.round(50 + (pitchVar < 30 ? 20 : -10)),
+      engagement: Math.round(50 + (pitchVar > 30 ? 20 : -10)),
+      energy: Math.round(avgVol * 500),
+      naturalness: Math.round(50 + (sessionData.wpm >= 100 && sessionData.wpm <= 170 ? 25 : -10))
+    },
+    duration: sessionData.duration,
+    wordCount: sessionData.wordCount,
+    language: selectedLanguage
+  }).then(coaching => {
+    renderAICoachPanel(coaching);
+  });
+}
+
+function renderAICoachPanel(coaching) {
+  const container = document.getElementById('ai-coach-content');
+  if (!container) return;
+
+  const scoreColor = coaching.overallScore >= 80 ? 'var(--success)' : coaching.overallScore >= 60 ? 'var(--warning)' : 'var(--error)';
+
+  container.innerHTML = `
+    <!-- Verdict -->
+    <div class="ai-verdict">
+      <div class="ai-verdict__score" style="color:${scoreColor}">${coaching.overallScore}</div>
+      <div class="ai-verdict__text">${coaching.overallVerdict}</div>
+      <div class="ai-verdict__source">${coaching.source === 'gemini' ? '✨ Powered by Gemini AI' : '⚡ Local Analysis'}</div>
+    </div>
+
+    <!-- Strengths & Improvements -->
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:20px">
+      <div class="glass-card" style="padding:16px">
+        <div style="font-size:var(--text-xs);font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--success);margin-bottom:8px">💪 Strengths</div>
+        ${coaching.topStrengths.map(s => `<div style="font-size:var(--text-sm);color:var(--text-secondary);margin-bottom:4px">✓ ${s}</div>`).join('')}
+      </div>
+      <div class="glass-card" style="padding:16px">
+        <div style="font-size:var(--text-xs);font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--warning);margin-bottom:8px">🎯 Work On</div>
+        ${coaching.topImprovements.map(s => `<div style="font-size:var(--text-sm);color:var(--text-secondary);margin-bottom:4px">→ ${s}</div>`).join('')}
+      </div>
+    </div>
+
+    <!-- Annotated Transcript -->
+    ${coaching.annotatedTranscript ? `
+    <div class="ai-section">
+      <div class="ai-section__title">📝 Annotated Transcript</div>
+      <div class="annotated-transcript">${formatAnnotatedTranscript(coaching.annotatedTranscript)}</div>
+    </div>` : ''}
+
+    <!-- Pause Map -->
+    ${coaching.pauseMap.length > 0 ? `
+    <div class="ai-section">
+      <div class="ai-section__title">⏸️ Where to Pause</div>
+      <div class="coaching-cards">
+        ${coaching.pauseMap.map(p => `
+          <div class="coaching-card coaching-card--pause">
+            <div class="coaching-card__badge pause-${p.duration}">${p.duration === 'short' ? '0.3s' : p.duration === 'medium' ? '0.8s' : '1.5s'}</div>
+            <div class="coaching-card__body">
+              <div class="coaching-card__highlight">After: "${p.afterWord}"</div>
+              <div class="coaching-card__reason">${p.reason}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : ''}
+
+    <!-- Pacing Notes -->
+    ${coaching.pacingNotes.length > 0 ? `
+    <div class="ai-section">
+      <div class="ai-section__title">🏃 Pacing</div>
+      <div class="coaching-cards">
+        ${coaching.pacingNotes.map(p => `
+          <div class="coaching-card coaching-card--${p.type}">
+            <div class="coaching-card__icon">${p.type === 'slow_down' ? '🐢' : p.type === 'speed_up' ? '⚡' : '✅'}</div>
+            <div class="coaching-card__body">
+              <div class="coaching-card__highlight">${p.segment}</div>
+              <div class="coaching-card__reason">${p.suggestion}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : ''}
+
+    <!-- Emphasis Words -->
+    ${coaching.emphasisWords.length > 0 ? `
+    <div class="ai-section">
+      <div class="ai-section__title">🔊 Words to Emphasize</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        ${coaching.emphasisWords.map(e => `
+          <div class="emphasis-chip" title="${e.reason}">
+            <strong>${e.word}</strong>
+            <span class="emphasis-chip__reason">${e.reason}</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : ''}
+
+    <!-- Filler Fixes -->
+    ${coaching.fillerFixes.length > 0 ? `
+    <div class="ai-section">
+      <div class="ai-section__title">🚫 Filler Word Fixes</div>
+      <div class="coaching-cards">
+        ${coaching.fillerFixes.map(f => `
+          <div class="coaching-card coaching-card--filler">
+            <div class="coaching-card__body">
+              <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+                <span style="text-decoration:line-through;color:var(--error);font-weight:600">${f.filler}</span>
+                <span style="color:var(--text-muted)">→</span>
+                <span style="color:var(--success);font-weight:600">${f.replacement}</span>
+              </div>
+              <div class="coaching-card__reason">${f.tip}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : ''}
+
+    <!-- Tone Assessment -->
+    <div class="ai-section">
+      <div class="ai-section__title">🎭 Tone & Delivery</div>
+      <div class="glass-card" style="padding:16px">
+        <div style="display:flex;gap:24px;margin-bottom:12px">
+          <div>
+            <div style="font-size:var(--text-xs);color:var(--text-tertiary);text-transform:uppercase;margin-bottom:4px">Current</div>
+            <div style="font-size:var(--text-sm);font-weight:600;color:var(--warning)">${coaching.toneAssessment.current}</div>
+          </div>
+          <div style="color:var(--text-muted);display:flex;align-items:center">→</div>
+          <div>
+            <div style="font-size:var(--text-xs);color:var(--text-tertiary);text-transform:uppercase;margin-bottom:4px">Target</div>
+            <div style="font-size:var(--text-sm);font-weight:600;color:var(--success)">${coaching.toneAssessment.target}</div>
+          </div>
+        </div>
+        ${coaching.toneAssessment.tips?.map(tip => `
+          <div style="font-size:var(--text-sm);color:var(--text-secondary);padding:6px 0;border-top:1px solid var(--glass-border)">💡 ${tip}</div>
+        `).join('') || ''}
+      </div>
+    </div>
+  `;
+}
+
+function formatAnnotatedTranscript(text) {
+  return text
+    .replace(/\[PAUSE:short\]/g, '<span class="pause-marker pause-short" title="Short pause (0.3s)">▸</span>')
+    .replace(/\[PAUSE:medium\]/g, '<span class="pause-marker pause-medium" title="Medium pause (0.8s)">▸▸</span>')
+    .replace(/\[PAUSE:long\]/g, '<span class="pause-marker pause-long" title="Long pause (1.5s)">▸▸▸</span>')
+    .replace(/\*\*(.*?)\*\*/g, '<strong class="emphasis-word">$1</strong>');
 }
 
 function resetSession() {
